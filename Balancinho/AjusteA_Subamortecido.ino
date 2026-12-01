@@ -1,6 +1,6 @@
 // Nano ESP32 • Bola e viga • Ajuste A subamortecido
 // Polos e ganhos do lugar das raízes no plano z, T = 20 ms.
-#include "Aplicacao.h"
+#include "src/Aplicacao.h"
 
 constexpr Sintonia SINTONIA = {
   0.813464772441136,  // p: polo do compensador
