@@ -1,36 +1,17 @@
 #include <Arduino.h>
 #include <BalancinhoAux.h>
 
-namespace
-{
-    // Últimos dois parâmetros: se forem timing budget (us) e período (ms)
-    // da medição, 20000/20 dão 50 Hz. Confira na struct do BalancinhoAux.
-    DistanceSensor sensor({216, 500, 4, 4, 60, 20000, 20});
-}
-
-#define SERVO_PIN D2
-
-constexpr int CENTER_PULSE = 1467;
-constexpr int US_PER_DEGREE = 11;
-
-// Referência da posição da bola (mm, mesma unidade de measurement.position).
-float reference = 0.0f;
-
-// Limites mecânicos do servo (graus).
-constexpr float MAX_ANGLE = 10.0f;
-constexpr float MIN_ANGLE = -10.0f;
-
-// Limite de medição (mm).
-constexpr float MAX_VALID_POSITION = 180.0f;
+// ---------------------------------------------------------------------
+// Período de amostragem: T = 20 ms (50 Hz)
+// ---------------------------------------------------------------------
+constexpr uint32_t CONTROL_PERIOD_MS = 20;
 
 // O projeto foi feito em metros e radianos: converte mm -> m no erro.
 constexpr float MM_TO_M = 0.001f;
 
-// Frequência de amostragem: 50 Hz.
-constexpr uint32_t CONTROL_PERIOD_MS = 20;
-
-// Ciclos seguidos sem medição nova antes de levar o servo ao centro.
-constexpr uint8_t MAX_STALE_CYCLES = 5;
+// Limites mecânicos do servo (graus).
+constexpr float MAX_ANGLE = 10.0f;
+constexpr float MIN_ANGLE = -10.0f;
 
 // ---------------------------------------------------------------------
 // Compensador projetado por alocação de polos direto em Z (T = 20 ms)
@@ -38,238 +19,80 @@ constexpr uint8_t MAX_STALE_CYCLES = 5;
 //   C(z) = (CTRL_B0 + CTRL_B1 z^-1) / (1 + CTRL_A1 z^-1)
 //
 // Planta: G(s) = -3,6308 / s^2 [m/rad], com ZOH.
-// Polos de malha fechada desejados:
-//   par dominante: wn = 2 rad/s, zeta = 0,7  (z = 0,972 ∠ ±0,029)
-//   terceiro polo: z = 0,7
+// Projeto lento para tolerar o atraso da média móvel de 20 taps (~190 ms):
+//   polos de MF (sem filtro): s = -0,6 e s = -2  -> z = 0,9881 e 0,9608
+//   terceiro polo: z = 0,8
 //
-// Equação a diferenças (e em m, u em rad):
-//   u[k] = -CTRL_A1*u[k-1] + CTRL_B0*e[k] + CTRL_B1*e[k-1]
+// Equação a diferenças (e em m, v em rad):
+//   v[k] = -CTRL_A1*v[k-1] + CTRL_B0*e[k] + CTRL_B1*e[k-1]
 // ---------------------------------------------------------------------
-constexpr float CTRL_B0 = -12.4817f;
-constexpr float CTRL_B1 = 12.1603f;
-constexpr float CTRL_A1 = -0.65305f;
+constexpr float CTRL_B0 = -21.4655f;
+constexpr float CTRL_B1 = 20.9938f;
+constexpr float CTRL_A1 = -0.61814f;
 
-// Memórias do controlador.
-float e_old = 0.0f; // m
-float u_old = 0.0f; // rad
-bool controllerStarted = false;
+// ---------------------------------------------------------------------
+// Ação integral em série (tipo PI lento):
+//
+//   D_I(z) = (z - z_i) / (z - 1),   z_i = e^(-0,2*0,02) ≈ 0,996
+//
+// Zero em 0,2 rad/s (10x abaixo de wn = 2 rad/s): perde ~6° de fase no
+// cruzamento e elimina o erro de regime causado por desnível do servo.
+// Forma equivalente: u = v + I,  I[k] = I[k-1] + KI_LAG*v[k-1]
+// ---------------------------------------------------------------------
+constexpr float KI_LAG = 0.008f;            // 1 - z_i
+constexpr float I_MAX = 3.0f * PI / 180.0f; // limite do integrador (rad)
+constexpr float ZONA_MORTA_I = 0.003f;      // m (3 mm): abaixo disso não integra
 
+// ---------------------------------------------------------------------
+// Estado do controlador
+// ---------------------------------------------------------------------
+float reference = 0.0f;    // mm
 float lastPosition = 0.0f; // mm
 
-float filterPosition(float input)
+float e_old = 0.0f; // m
+float v_old = 0.0f; // rad (saída do avanço em k-1)
+float integ = 0.0f; // rad (termo integral)
+bool controllerStarted = false;
+
+void reiniciarControlador()
 {
-    constexpr size_t taps = 3;
-    constexpr float coefficient = 1.0f / taps;
-
-    static float history[taps] = {};
-    static bool initialized = false;
-
-    if (!initialized)
-    {
-        for (size_t i = 0; i < taps; ++i)
-        {
-            history[i] = input;
-        }
-
-        initialized = true;
-    }
-
-    for (size_t i = taps - 1; i > 0; --i)
-    {
-        history[i] = history[i - 1];
-    }
-
-    history[0] = input;
-
-    float output = 0.0f;
-
-    for (size_t i = 0; i < taps; ++i)
-    {
-        output += coefficient * history[i];
-    }
-
-    return output;
-}
-
-void writeAngle(float deg)
-{
-    int pulse =
-        CENTER_PULSE +
-        static_cast<int>(deg * US_PER_DEGREE);
-
-    uint32_t duty =
-        ((uint64_t)pulse * ((1 << 14) - 1)) / 20000;
-
-    ledcWrite(SERVO_PIN, duty);
-}
-
-void applyReferenceCommand(String command)
-{
-    command.trim();
-    command.replace(',', '.'); // aceita "12,5"
-
-    // Basta digitar o número. Um "r" na frente ainda é tolerado.
-    if (command.length() > 0 &&
-        (command[0] == 'r' || command[0] == 'R'))
-    {
-        command = command.substring(1);
-        command.trim();
-    }
-
-    char first = command.length() > 0 ? command[0] : '\0';
-
-    bool numeric =
-        (first >= '0' && first <= '9') ||
-        first == '-' || first == '+' || first == '.';
-
-    if (!numeric)
-    {
-        Serial.println("Valor invalido. Digite a referencia em mm (ex.: 50)");
-        return;
-    }
-
-    float newReference = command.toFloat();
-
-    if (newReference > MAX_VALID_POSITION)
-    {
-        newReference = MAX_VALID_POSITION;
-    }
-
-    if (newReference < -MAX_VALID_POSITION)
-    {
-        newReference = -MAX_VALID_POSITION;
-    }
-
-    reference = newReference;
-
-    // Atualiza o erro anterior para evitar
-    // um pico decorrente da mudança do setpoint.
-    e_old = (reference - lastPosition) * MM_TO_M;
-
-    Serial.print("Nova referencia (mm): ");
-    Serial.println(reference);
-}
-
-// Leitura da serial sem bloquear o controle: monta a linha caractere a
-// caractere e aceita \n, \r, \r\n ou nenhum terminador (envia após 1 s
-// sem novos caracteres). Funciona com monitores que mandam cada tecla
-// na hora, como o do PlatformIO.
-void readReferenceCommand()
-{
-    static String line;
-    static uint32_t lastCharTime = 0;
-
-    while (Serial.available())
-    {
-        char c = static_cast<char>(Serial.read());
-        lastCharTime = millis();
-
-        if (c == '\n' || c == '\r')
-        {
-            if (line.length() > 0)
-            {
-                applyReferenceCommand(line);
-                line = "";
-            }
-        }
-        else if (line.length() < 24)
-        {
-            line += c;
-        }
-    }
-
-    if (line.length() > 0 && millis() - lastCharTime > 1000)
-    {
-        applyReferenceCommand(line);
-        line = "";
-    }
+    integ = 0.0f;
+    v_old = 0.0f;
+    controllerStarted = false;
 }
 
 void setup()
 {
-    Serial.begin(115200);
-
-    ledcAttach(SERVO_PIN, 50, 14);
-
-    writeAngle(0.0f);
-
-    if (!sensor.begin())
-    {
-        Serial.println("Sensor nao encontrado!");
-
-        while (true)
-        {
-        }
-    }
-
-    Serial.println();
-    Serial.println("Sistema iniciado.");
-    Serial.println("Compensador digital por alocacao de polos - 50 Hz");
-    Serial.println("Digite a referencia em mm e tecle Enter.");
-    Serial.println("Exemplos: 0, 50, -30");
+    iniciarHardware();
 }
 
 void loop()
 {
-    readReferenceCommand();
+    // Nova referência: atualiza o erro anterior para evitar
+    // um pico decorrente da mudança do setpoint.
+    if (lerReferencia(reference))
+    {
+        e_old = (reference - lastPosition) * MM_TO_M;
+    }
 
-    static uint32_t lastControl = 0;
-
-    uint32_t currentTime = millis();
-
-    if (currentTime - lastControl < CONTROL_PERIOD_MS)
+    if (!periodoControle(CONTROL_PERIOD_MS))
     {
         return;
     }
 
-    // Avança exatamente um período (sem acumular deriva).
-    // Se atrasou mais de um período, ressincroniza.
-    lastControl += CONTROL_PERIOD_MS;
+    float position = 0.0f;
+    EstadoSensor estado = lerPosicao(position);
 
-    if (currentTime - lastControl >= CONTROL_PERIOD_MS)
+    if (estado == EstadoSensor::SensorParado)
     {
-        lastControl = currentTime;
-    }
-
-    // Mantém T fixo em 20 ms: se não chegou medição nova,
-    // reutiliza a última em vez de pular o ciclo.
-    static float rawPosition = 0.0f;
-    static bool haveMeasurement = false;
-    static uint8_t staleCycles = 0;
-
-    DistanceMeasurement measurement{};
-
-    if (sensor.update(measurement))
-    {
-        rawPosition = measurement.position;
-        haveMeasurement = true;
-        staleCycles = 0;
-    }
-    else if (staleCycles < 255)
-    {
-        ++staleCycles;
-    }
-
-    if (!haveMeasurement)
-    {
+        // Sensor sem responder: servo ao centro e controlador zerado.
+        escreverAngulo(0.0f);
+        reiniciarControlador();
         return;
     }
 
-    if (staleCycles > MAX_STALE_CYCLES)
+    if (estado != EstadoSensor::Ok)
     {
-        // Sensor sem responder: servo ao centro.
-        writeAngle(0.0f);
-        return;
-    }
-
-    float position =
-        filterPosition(rawPosition) / 1.043f;
-
-    if (position > MAX_VALID_POSITION)
-    {
-        Serial.print("Medicao ignorada: ");
-        Serial.println(position);
-
         return;
     }
 
@@ -285,41 +108,35 @@ void loop()
         controllerStarted = true;
     }
 
-    // u[k] = -CTRL_A1*u[k-1] + CTRL_B0*e[k] + CTRL_B1*e[k-1]
-    float angleRad =
-        -CTRL_A1 * u_old
+    // Integrador: I[k] = I[k-1] + KI_LAG*v[k-1]
+    const float integAntes = integ;
+    if (fabsf(e) > ZONA_MORTA_I)
+    {
+        integ = saturar(integ + KI_LAG * v_old, -I_MAX, I_MAX);
+    }
+
+    // Avanço: v[k] = -CTRL_A1*v[k-1] + CTRL_B0*e[k] + CTRL_B1*e[k-1]
+    float v =
+        -CTRL_A1 * v_old
         + CTRL_B0 * e
         + CTRL_B1 * e_old;
 
-    // Converte radianos para graus.
-    float angle =
-        angleRad * 180.0f / PI;
+    // Saída total em graus.
+    float angleBruto = (v + integ) * 180.0f / PI;
+    float angle = saturar(angleBruto, MIN_ANGLE, MAX_ANGLE);
 
-    // Saturação mecânica.
-    if (angle > MAX_ANGLE)
+    // Anti-windup: se saturou, desfaz a integração deste ciclo.
+    if (angle != angleBruto)
     {
-        angle = MAX_ANGLE;
+        integ = integAntes;
     }
 
-    if (angle < MIN_ANGLE)
-    {
-        angle = MIN_ANGLE;
-    }
-
-    // Armazena a saída efetivamente aplicada (anti-windup),
-    // convertida novamente para radianos.
-    u_old = angle * PI / 180.0f;
-
-    // Atualiza o erro anterior.
+    // Atualiza memórias.
+    v_old = v;
     e_old = e;
 
-    writeAngle(angle);
+    escreverAngulo(angle);
 
-    // Saída serial:
-    // posição (mm), referência (mm), ângulo (graus)
-    Serial.print(position);
-    Serial.print(",");
-    Serial.print(reference);
-    Serial.print(",");
-    Serial.println(angle);
+    // posição (mm), referência (mm), ângulo (graus), integral (graus)
+    imprimirValores({position, reference, angle, integ * 180.0f / PI});
 }
