@@ -1,5 +1,6 @@
 #include "Aplicacao.h"
 #include "BalancinhoAux.h"
+#include "ConfigBancada.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,9 +10,6 @@ namespace {
 constexpr uint32_t PERIODO_US = 20000;
 constexpr uint32_t SEM_DADO_US = 5 * PERIODO_US;
 constexpr double RAD_POR_GRAU = 0.017453292519943295;
-constexpr double CENTRO_US = 1467.0;
-constexpr double US_POR_GRAU_SERVO = 11.0;
-constexpr double GRAUS_SERVO_POR_GRAU_VIGA = 1.0; // medir no mecanismo
 static_assert(GRAUS_SERVO_POR_GRAU_VIGA > 0, "Escala servo/viga deve ser positiva.");
 constexpr double DIVISOR_POSICAO = 1.043;
 constexpr double FAIXA_MM = 180.0;
@@ -22,7 +20,8 @@ constexpr bool ATRASAR_RETORNO_UM_CICLO = false;
 
 DistanceSensor sensor({216, 500, 4, 4, 60, 20000, 20});
 ServoActuator servo({D2, 0, 50, 14, CENTRO_US, US_POR_GRAU_SERVO, 10.0f});
-Avanco controle({0, 0, 0});
+Avanco controle({0, 0, 0, 0, 0});
+double compGraus = COMP_INICIAL_GRAUS;
 bool pwmOk = false, sensorOk = false, ativo = false;
 uint32_t tickUs = 0, tentativaMs = 0, ultimoValidoUs = 0;
 double rMm = 0, amostras[3] = {}, mediaMm = 0, uGraus = 0;
@@ -67,6 +66,15 @@ void aceitarLinha(char* linha) {
   *fim = 0;
   if (!*linha) return;
   if (strcmp(linha, "csv") == 0) { pedirCabecalho = true; return; }
+  if (strncmp(linha, "comp ", 5) == 0) {
+    char* fimComp = nullptr;
+    const double valor = strtod(linha+5, &fimComp);
+    if (fimComp != linha+5 && *fimComp == 0 && isfinite(valor) && valor >= 0 && valor <= 3) {
+      compGraus = valor;
+      aviso("Correcao do servo atualizada (graus).");
+    } else aviso("Use comp 0 ou comp 2; intervalo de 0 a 3 graus.");
+    return;
+  }
   if (*linha == 'r' || *linha == 'R') ++linha;
   for (char* c = linha; *c; ++c) if (*c == ',') *c = '.';
   char* depois = nullptr;
@@ -104,7 +112,7 @@ void lerSerial() {
 void nivelar() {
   if (pwmOk) servo.write(0.0f);
   uGraus = 0;
-  controle.reiniciar(0);
+  controle.reiniciar(0, rMm/1000.0);
   ativo = false;
 }
 
@@ -127,7 +135,7 @@ void ciclo() {
       for (double& v : amostras) v = xMm;
       mediaMm = xMm;
       indice = 0;
-      controle.reiniciar(xMm / 1000.0);
+      controle.reiniciar(xMm / 1000.0, rMm/1000.0);
     } else {
       amostras[indice] = xMm;
       indice = (indice+1) % 3;
@@ -137,11 +145,15 @@ void ciclo() {
   }
   const double yMm = ATRASAR_RETORNO_UM_CICLO && !iniciando ? mediaAntiga : mediaMm;
   if (ativo) {
-    const double livre = controle.calcular(rMm/1000.0, yMm/1000.0);
-    const double viga = constrain(livre / RAD_POR_GRAU, -LIMITE_GRAUS, LIMITE_GRAUS);
-    const float aplicadoServo = servo.write(viga * GRAUS_SERVO_POR_GRAU_VIGA);
-    uGraus = aplicadoServo / GRAUS_SERVO_POR_GRAU_VIGA;
-    controle.registrarAplicado(uGraus * RAD_POR_GRAU);
+    const double limiteVirtual = fmin(LIMITE_GRAUS,
+        (LIMITE_GRAUS-compGraus)/GRAUS_SERVO_POR_GRAU_VIGA);
+    const double virtualRad = controle.calcular(rMm/1000., yMm/1000.,
+        limiteVirtual*RAD_POR_GRAU, valida);
+    const double virtualServo = virtualRad/RAD_POR_GRAU*GRAUS_SERVO_POR_GRAU_VIGA;
+    const double faixa = fmax(-1., fmin(1., virtualServo/TRANSICAO_GRAUS));
+    const float pedido = servo.write(virtualServo + compGraus*faixa);
+    uGraus = pedido;  // comando; ângulo real requer medição
+
   }
   if (txPos == txTam && !pedirCabecalho && Serial) {
     const int n = snprintf(tx, sizeof(tx),
