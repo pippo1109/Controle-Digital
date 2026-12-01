@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 BOLA E VIGA | AJUSTE A COM INTEGRAL E AVANÇO | Nano ESP32
 Extraia a pasta BolaVigaIntegralA e abra apenas BolaVigaIntegralA.ino no Arduino IDE. Instale VL53L1X
 da Pololu. Preserve a subpasta src. No PlatformIO, abra a pasta com platformio.ini.
@@ -13,3 +14,15 @@ ser alterado entre ensaios. No CSV, u_deg é a ordem após o mapa, pulso_us é o
 solicitado antes da quantização PWM. Nenhum deles mede o ângulo mecânico.
 Para empurrões mantenha a referência em 0, espere a bola estabilizar e dê um toque.
 Compare o retorno à faixa de ±2 mm e a oscilação nos 2 s finais.
+=======
+Bola e viga – ajuste B sobreamortecido
+
+1. Extraia o ZIP. Arduino IDE: abra AjusteB_Sobreamortecido.ino na pasta de mesmo nome, mantenha a subpasta src, selecione Arduino Nano ESP32 e instale VL53L1X de Pololu no gerenciador de bibliotecas. Clique em Verificar e depois em Carregar. PlatformIO: abra a pasta que contém platformio.ini e use Build/Upload. Essa configuração foi preparada para espressif32 6.9.0. A cópia local de BalancinhoAux tem adaptação de PWM para cores 2.x e 3.x e verifica a configuração de tempo e modo do sensor.
+2. Conexões usadas: servo D2, VL53L1X no I2C padrão (A4/SDA, A5/SCL), terra comum. A calibração recebida é centro óptico 216 mm, centro PWM 1467 µs e 11 µs por grau de servo. O primeiro comando ao ligar é nivelar. Com a primeira leitura válida a regulação já entra em ação para r = 0. O alvo é relativo ao centro, positivo para longe do sensor.
+3. Abra o monitor em 115200. Envie 0 e Enter antes do ensaio. Com a bola parada no centro, envie 50 e Enter para deslocar +50 mm; envie 0 para voltar. Valores negativos aproximam a bola do sensor. Aceita vírgula decimal e o prefixo r. Sem terminador, o comando entra após 1 segundo de inatividade. Faixa da referência: −180 a +180 mm. Envie csv para repetir o cabeçalho.
+4. O CSV fornece t_s (tempo do ciclo), r_mm, d_mm (distância bruta; −1 quando não há dado novo), x_mm = (d_mm−216)/1,043 na leitura nova, y_mm (posição filtrada efetivamente usada), u_deg (ângulo comandado de viga após limites), pulso_us (largura comandada antes da quantização PWM), nova, valida e ativo (0/1). Para posição experimental, use x_mm nas linhas com valida=1. Para interpretar o comando, use y_mm. A rotina de sobreposição do antigo script Python multiplicava por 1,043; nesta montagem use x_mm ou substitua essa linha por x = (d[rec] - d0) / 1.043 e informe d0=216. Mensagens iniciadas por # são diagnósticos.
+5. A cada 20 ms usa a média das três últimas leituras aceitas. Sem dado novo, retém a média. Ao completar cinco ciclos sem dado válido ou 100 ms desde o último, nivela e limpa as memórias. Ao voltar uma leitura válida, recomeça com o filtro inicializado naquela posição. Uma atualização do alvo preserva as memórias.
+6. O sinal do pulso segue o programa que funcionou: ângulo positivo aumenta o pulso. GRAUS_SERVO_POR_GRAU_VIGA em src/Aplicacao.cpp começa em 1,0. Para calibrar, meça quantos graus o servo precisa girar para inclinar o trilho um grau. Os dois limites, de servo e viga, estão em ±10°. O pulso solicitado fica entre 1357 e 1577 µs com esta calibração. O PWM neutro usa 1201 contagens, o mesmo valor que o código de referência produz ao truncar o duty de 1467 µs. O deslocamento é arredondado para a contagem mais próxima. O valor u_deg é comando; medir o ângulo real exige inclinômetro ou câmera.
+7. ATRASAR_RETORNO_UM_CICLO começa em false, como na montagem que funcionou. O modelo Python assume um ciclo adicional no retorno e ângulo ideal. A latência física inclui a integração do sensor e o instante de leitura; o firmware não insere mais 20 ms por padrão. Para emular explicitamente o atraso de software em um ensaio com dados sem latência, altere a constante para true. O relógio do laço a 50 Hz não garante 50 medições válidas por segundo: confira a coluna valida.
+8. Coeficientes e lógica verificados no computador em C++ contra o modelo Python. Não houve compilação com o compilador Xtensa do Nano ESP32 nem teste elétrico no protótipo nesta entrega.
+>>>>>>> fernando_B
