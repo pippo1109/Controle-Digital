@@ -95,7 +95,7 @@ bool DistanceSensor::update(DistanceMeasurement& measurement) {
 namespace {
 // centerPosition, timeout (ms), ROI largura, ROI altura, ROI centro,
 // timing budget (us), período contínuo (ms): 20000 us / 20 ms = 50 Hz.
-DistanceSensor sensor({216, 500, 4, 4, 60, 20000, 20});
+DistanceSensor sensor({210, 500, 4, 4, 60, 20000, 20});
 
 // Fator de escala da posição medida.
 constexpr float POSITION_DIVISOR = 1.043f;
