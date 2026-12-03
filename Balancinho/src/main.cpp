@@ -76,15 +76,22 @@ constexpr float HIST_GRAUS = 0.6f;
 constexpr float ZONA_ENTRA_MM = 15.0f;
 constexpr float ZONA_SAI_MM = 15.0f;
 constexpr float VEL_ENTRA_MM_S = 10.0f;
-constexpr float VEL_SAI_MM_S = 20.0f;
+constexpr float VEL_SAI_MM_S = 30.0f;
 constexpr size_t AMOSTRAS_VELOCIDADE = 10;    // velocidade = inclinação em 200 ms
 
-// RAMPA DA REFERÊNCIA: em vez de pular, a referência anda até o novo valor
-// com velocidade máxima VEL_REFERENCIA_MM_S. No ensaio, a bola passava da
-// referência ~0,31 s x (velocidade de chegada): chegando a 90-220 mm/s ela
-// passava 25-50 mm. Limitando a 50 mm/s, a previsão é ~15 mm (a zona morta).
-// 0 = degrau puro (como antes).
-constexpr float VEL_REFERENCIA_MM_S = 50.0f;
+// RAMPA DA REFERÊNCIA PROPORCIONAL AO DEGRAU: a referência anda até o novo
+// alvo com velocidade
+//     v = |novo alvo - referência atual| / TEMPO_RAMPA_S
+// limitada entre VEL_REF_MIN_MM_S e VEL_REF_MAX_MM_S. Degrau maior -> rampa
+// mais rápida; todo degrau dentro dos limites leva ~TEMPO_RAMPA_S.
+//   ex. (2 s, 20-80 mm/s): 30 mm -> 20 mm/s (1,5 s); 100 mm -> 50 mm/s (2 s);
+//       200 mm -> 80 mm/s (2,5 s)
+// O máximo limita o sobressinal: no ensaio a bola passava ~0,31 s x a
+// velocidade de chegada (80 mm/s -> ~25 mm).
+constexpr bool USAR_RAMPA = true;             // false = degrau puro
+constexpr float TEMPO_RAMPA_S = 2.0f;
+constexpr float VEL_REF_MIN_MM_S = 20.0f;
+constexpr float VEL_REF_MAX_MM_S = 80.0f;
 
 // Teste automático (comando "t"): degraus aleatórios de referência
 constexpr int TESTE_NUM_DEGRAUS = 10;
@@ -100,6 +107,7 @@ constexpr float MM_TO_M = 0.001f;
 // Estado
 float alvo = 0.0f;          // mm: referência pedida (serial ou teste)
 float reference = 0.0f;     // mm: referência em uso pelo controle (anda em rampa até o alvo)
+float velRampa = VEL_REF_MIN_MM_S;  // mm/s: velocidade da rampa do degrau atual
 float lastPosition = 0.0f;  // mm
 float e_old = 0.0f;         // m
 float v_old = 0.0f;         // rad (saída do avanço em k-1)
@@ -210,18 +218,21 @@ void definirReferencia(float mm)
     alvo = saturar(mm, -MAX_VALID_POSITION, MAX_VALID_POSITION);
     naZona = false;                      // novo alvo: sai da zona morta e volta a controlar
 
-    if (VEL_REFERENCIA_MM_S <= 0.0f)     // sem rampa: degrau
+    if (!USAR_RAMPA)                     // sem rampa: degrau
     {
         reference = alvo;
         referenciaMudou();
+        return;
     }
+    // velocidade da rampa proporcional ao tamanho do degrau (com limites)
+    velRampa = saturar(fabsf(alvo - reference) / TEMPO_RAMPA_S, VEL_REF_MIN_MM_S, VEL_REF_MAX_MM_S);
 }
 
 // Avança a referência em uso na direção do alvo (rampa), uma vez por período.
 void atualizarRampa()
 {
-    if (VEL_REFERENCIA_MM_S <= 0.0f || reference == alvo) return;
-    const float passo = VEL_REFERENCIA_MM_S * CONTROL_PERIOD_MS * 0.001f;
+    if (!USAR_RAMPA || reference == alvo) return;
+    const float passo = velRampa * CONTROL_PERIOD_MS * 0.001f;
     if (fabsf(alvo - reference) <= passo) reference = alvo;   // chega exatamente no alvo
     else reference += (alvo > reference) ? passo : -passo;
     referenciaMudou();
@@ -280,7 +291,10 @@ void atualizarTeste(uint32_t agora)
     Serial.print("/");
     Serial.print(TESTE_NUM_DEGRAUS);
     Serial.print(": referencia = ");
-    Serial.println(alvo);
+    Serial.print(alvo);
+    Serial.print(" (rampa ");
+    Serial.print(velRampa, 1);
+    Serial.println(" mm/s)");
 }
 
 // ---------------------------------------------------------------------
@@ -320,7 +334,10 @@ void applyReferenceCommand(String command)
 
     definirReferencia(command.toFloat());
     Serial.print("# Nova referencia (mm): ");
-    Serial.println(alvo);
+    Serial.print(alvo);
+    Serial.print(" (rampa ");
+    Serial.print(velRampa, 1);
+    Serial.println(" mm/s)");
 }
 
 void readReferenceCommand()
